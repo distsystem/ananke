@@ -19,6 +19,16 @@ pub struct Renewal {
     pub retry_after: Duration,
 }
 
+/// How one renewal attempt of [`Holder::keep_renewed`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenewalOutcome {
+    Renewed,
+    /// It failed or went unanswered; the holder tries again while the lease lasts.
+    Retrying,
+    /// The lease ended before a renewal succeeded, or another process took it.
+    Lost,
+}
+
 /// A lease renewed by a background task, from [`Holder::keep_renewed`] until [`Renewed::release`].
 pub struct Renewed {
     lost: watch::Receiver<Option<String>>,
@@ -27,8 +37,14 @@ pub struct Renewed {
 }
 
 impl Holder {
-    /// Renews the lease every [`Renewal::every`] in a background task.
-    pub fn keep_renewed(self, clock: Arc<dyn Clock>, renewal: Renewal) -> Renewed {
+    /// Renews the lease every [`Renewal::every`] in a background task, telling `report` how each
+    /// attempt ended.
+    pub fn keep_renewed(
+        self,
+        clock: Arc<dyn Clock>,
+        renewal: Renewal,
+        report: impl Fn(RenewalOutcome) + Send + 'static,
+    ) -> Renewed {
         assert!(
             renewal.every + 2 * renewal.attempt_timeout < self.config.lease,
             "a renewal and one more attempt must fit in the lease: {renewal:?} against {:?}",
@@ -36,7 +52,7 @@ impl Holder {
         );
         let (lost_tx, lost) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(run(self, clock, renewal, stopped, lost_tx));
+        let task = tokio::spawn(run(self, clock, renewal, report, stopped, lost_tx));
         Renewed { lost, stop, task }
     }
 }
@@ -71,6 +87,7 @@ async fn run(
     mut holder: Holder,
     clock: Arc<dyn Clock>,
     renewal: Renewal,
+    report: impl Fn(RenewalOutcome),
     mut stopped: oneshot::Receiver<()>,
     lost: watch::Sender<Option<String>>,
 ) -> Option<Holder> {
@@ -93,12 +110,19 @@ async fn run(
             .saturating_sub(sent)
             .min(renewal.attempt_timeout);
         match tokio::time::timeout(attempt, holder.renew(&*clock)).await {
-            Ok(Ok(())) => next = sent + renewal.every,
+            Ok(Ok(())) => {
+                next = sent + renewal.every;
+                report(RenewalOutcome::Renewed);
+            }
             Ok(Err(Error::Lost)) => break "another process took the lease".to_owned(),
-            Ok(Err(_)) => next = clock.now() + renewal.retry_after,
-            Err(_) => {}
+            Ok(Err(_)) => {
+                next = clock.now() + renewal.retry_after;
+                report(RenewalOutcome::Retrying);
+            }
+            Err(_) => report(RenewalOutcome::Retrying),
         }
     };
+    report(RenewalOutcome::Lost);
     let _ = lost.send(Some(why));
     None
 }

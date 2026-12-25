@@ -360,7 +360,7 @@ async fn the_lease_is_one_object() {
 #[cfg(feature = "tokio")]
 mod background {
     use super::*;
-    use ananke_lease::Renewal;
+    use ananke_lease::{Renewal, RenewalOutcome};
     use object_store::PutPayload;
 
     const RENEWAL: Renewal = Renewal {
@@ -409,7 +409,10 @@ mod background {
             .await
             .unwrap()
             .unwrap();
-        let renewed = a.keep_renewed(clock.clone(), RENEWAL);
+        let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = outcomes.clone();
+        let report = move |outcome| seen.lock().unwrap().push(outcome);
+        let renewed = a.keep_renewed(clock.clone(), RENEWAL, report);
         tokio::time::sleep(Duration::from_secs(30)).await;
         let (id, record) = stored(&mem).await;
         assert!(id >= 10, "renewed only {} times in 30 s", id - 1);
@@ -423,6 +426,13 @@ mod background {
             .await
             .unwrap();
         assert_eq!(why, "another process took the lease");
+        let outcomes = outcomes.lock().unwrap().clone();
+        assert_eq!(outcomes.last(), Some(&RenewalOutcome::Lost));
+        assert!(
+            outcomes[..outcomes.len() - 1]
+                .iter()
+                .all(|o| *o == RenewalOutcome::Renewed)
+        );
         assert_eq!(record["holder"], format!("{:032x}", 1));
         renewed.release().await.unwrap();
         assert_eq!(stored(&mem).await.1["holder"], format!("{:032x}", 2));
@@ -443,7 +453,7 @@ mod background {
             .unwrap();
         let valid_until = a.valid_until();
         failing.fail.store(true, Ordering::SeqCst);
-        let renewed = a.keep_renewed(clock.clone(), RENEWAL);
+        let renewed = a.keep_renewed(clock.clone(), RENEWAL, |_| {});
         let why = tokio::time::timeout(Duration::from_secs(20), renewed.lost())
             .await
             .expect("a holder that cannot renew stops when its lease ends");
@@ -460,7 +470,7 @@ mod background {
             .await
             .unwrap()
             .unwrap();
-        let renewed = a.keep_renewed(clock.clone(), RENEWAL);
+        let renewed = a.keep_renewed(clock.clone(), RENEWAL, |_| {});
         tokio::time::sleep(Duration::from_secs(7)).await;
         renewed.release().await.unwrap();
         let b = try_acquire(&store, &*clock, CONFIG, 2, null)

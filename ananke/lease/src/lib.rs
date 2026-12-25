@@ -33,5 +33,5 @@ pub use lease::{
 };
 pub use record::{Record, RecordCodec};
 #[cfg(feature = "tokio")]
-pub use renew::{Renewal, Renewed};
+pub use renew::{Renewal, RenewalOutcome, Renewed};
 pub use single::SingleObjectProtocol;
