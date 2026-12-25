@@ -1,0 +1,10 @@
+# A workspace of its own, with its own lock file, so that the fork never edits the upstream
+# Cargo.toml and Cargo.lock.
+[workspace]
+resolver = "3"
+members = ["lease"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
