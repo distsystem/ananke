@@ -23,3 +23,7 @@ Reports drawn up on the lines I propose may at first seem rough as compared with
 
 Do not add `#[non_exhaustive]` to an enum only to avoid a future breaking change.
 Prefer exhaustive enum matches, even when a new variant causes a breaking API change.
+
+# Fork
+
+This repository is ananke, a fork of SlateDB. Read `ananke/AGENTS.md` before you change any file.
