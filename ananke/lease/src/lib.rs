@@ -12,6 +12,9 @@
 //! Each acquisition stores an epoch one larger than the one before it. A holder that reads a
 //! different epoch or holder token has lost the lease. The store's clock is not used.
 //!
+//! A [`Watch`] keeps what a process has read of the lease from one attempt to the next, and tells
+//! whether the holder renewed the lease while it watched.
+//!
 //! The crate needs no async runtime: waits go through the sleep function the caller passes to
 //! [`acquire`]. With the `tokio` feature, [`Holder::keep_renewed`] renews in a background task.
 
@@ -26,7 +29,7 @@ mod single;
 pub use clock::BootClock;
 pub use clock::{Clock, ManualClock};
 pub use lease::{
-    Config, Error, Held, Holder, LeaseStore, acquire, object_store_lease, try_acquire,
+    Config, Error, Held, Holder, LeaseStore, Watch, acquire, object_store_lease, try_acquire,
 };
 pub use record::{Record, RecordCodec};
 #[cfg(feature = "tokio")]

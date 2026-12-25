@@ -56,11 +56,70 @@ pub enum Error {
 #[derive(Clone, Debug)]
 pub struct Held {
     pub payload: Value,
+    /// Whether the lease changed since the watch first read it: its holder renewed it, so the
+    /// holder was alive while the watch looked.
+    pub renewed: bool,
+    /// How long until the watch takes the lease, if the lease does not change before then.
+    pub expires_in: Duration,
 }
 
-/// Takes the lease if nobody holds it: it does not exist, or its holder released it. `token`
-/// identifies this process in the lease; give every process a different one. `payload` computes
-/// the payload to store from the previous payload, if any.
+/// What a process that wants the lease has seen of it, kept from one attempt to the next.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// The version of the held lease that this watch read first.
+    first: Option<MonotonicId>,
+    /// The version read last, and the time, by the watcher's clock, of the first read that found it.
+    seen: Option<(MonotonicId, Duration)>,
+}
+
+impl Watch {
+    /// Takes the lease if nobody holds it (it does not exist, or its holder released it), or if
+    /// this watch has found the same version of it for [`Config::stale_after`] by `clock`.
+    /// `token` identifies this process in the lease; give every process a different one.
+    /// `payload` computes the payload to store from the previous payload, if any.
+    pub async fn try_acquire(
+        &mut self,
+        store: &LeaseStore,
+        clock: &dyn Clock,
+        config: Config,
+        token: u128,
+        payload: impl Fn(Option<&Value>) -> Value,
+    ) -> Result<Result<Holder, Held>, Error> {
+        loop {
+            let object = SimpleTransactionalObject::try_load(store.clone()).await?;
+            // Read after the lease: the version was in place by this time.
+            let now = clock.now();
+            let stale = match (&object, self.seen) {
+                (Some(object), Some((id, since))) => {
+                    object.id() == id && now >= since + config.stale_after()
+                }
+                _ => false,
+            };
+            match take(store, object, stale, clock, config, token, &payload).await? {
+                Attempt::Taken(holder) => {
+                    *self = Watch::default();
+                    return Ok(Ok(holder));
+                }
+                Attempt::Held(payload, id) => {
+                    let since = match self.seen {
+                        Some((seen, since)) if seen == id => since,
+                        _ => now,
+                    };
+                    self.seen = Some((id, since));
+                    let first = *self.first.get_or_insert(id);
+                    return Ok(Err(Held {
+                        payload,
+                        renewed: first != id,
+                        expires_in: (since + config.stale_after()).saturating_sub(now),
+                    }));
+                }
+                Attempt::Changed => self.seen = None,
+            }
+        }
+    }
+}
+
+/// Takes the lease if nobody holds it: it does not exist, or its holder released it.
 pub async fn try_acquire(
     store: &LeaseStore,
     clock: &dyn Clock,
@@ -68,19 +127,13 @@ pub async fn try_acquire(
     token: u128,
     payload: impl Fn(Option<&Value>) -> Value,
 ) -> Result<Result<Holder, Held>, Error> {
-    loop {
-        let object = SimpleTransactionalObject::try_load(store.clone()).await?;
-        match take(store, object, false, clock, config, token, &payload).await? {
-            Attempt::Taken(holder) => return Ok(Ok(holder)),
-            Attempt::Held(held, _) => return Ok(Err(held)),
-            Attempt::Changed => {}
-        }
-    }
+    Watch::default()
+        .try_acquire(store, clock, config, token, payload)
+        .await
 }
 
-/// Takes the lease, waiting while another process holds it. It takes a held lease once the lease
-/// has not changed for [`Config::stale_after`] by `clock`, and reads the lease at least every
-/// `poll`, so that a release is noticed. `sleep` waits for the given time.
+/// Takes the lease, waiting while another process holds it, with a [`Watch`] that reads the lease
+/// at least every `poll`, so that a release is noticed. `sleep` waits for the given time.
 pub async fn acquire<W: Future<Output = ()>>(
     store: &LeaseStore,
     clock: &dyn Clock,
@@ -90,36 +143,21 @@ pub async fn acquire<W: Future<Output = ()>>(
     payload: impl Fn(Option<&Value>) -> Value,
     sleep: impl Fn(Duration) -> W,
 ) -> Result<Holder, Error> {
-    // The version of the held lease and the time, by `clock`, of the first read that found it.
-    let mut watching: Option<(MonotonicId, Duration)> = None;
+    let mut watch = Watch::default();
     loop {
-        let object = SimpleTransactionalObject::try_load(store.clone()).await?;
-        // Read after the lease: the version was in place by this time.
-        let now = clock.now();
-        let stale = match (&object, watching) {
-            (Some(object), Some((id, since))) => {
-                object.id() == id && now >= since + config.stale_after()
-            }
-            _ => false,
-        };
-        match take(store, object, stale, clock, config, token, &payload).await? {
-            Attempt::Taken(holder) => return Ok(holder),
-            Attempt::Held(_, id) => {
-                let since = match watching {
-                    Some((seen, since)) if seen == id => since,
-                    _ => now,
-                };
-                watching = Some((id, since));
-                sleep((since + config.stale_after()).saturating_sub(now).min(poll)).await;
-            }
-            Attempt::Changed => watching = None,
+        match watch
+            .try_acquire(store, clock, config, token, &payload)
+            .await?
+        {
+            Ok(holder) => return Ok(holder),
+            Err(held) => sleep(held.expires_in.min(poll)).await,
         }
     }
 }
 
 enum Attempt {
     Taken(Holder),
-    Held(Held, MonotonicId),
+    Held(Value, MonotonicId),
     /// The lease changed between the read and the write.
     Changed,
 }
@@ -152,10 +190,7 @@ async fn take(
     };
     let current = object.object();
     if current.held && !stale {
-        let held = Held {
-            payload: current.payload.clone(),
-        };
-        return Ok(Attempt::Held(held, object.id()));
+        return Ok(Attempt::Held(current.payload.clone(), object.id()));
     }
     let mut dirty = object.prepare_dirty()?;
     dirty.value = Record {

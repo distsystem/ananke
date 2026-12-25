@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ananke_lease::{
-    Clock, Config, Error, LeaseStore, ManualClock, Record, acquire, object_store_lease, try_acquire,
+    Clock, Config, Error, LeaseStore, ManualClock, Record, Watch, acquire, object_store_lease,
+    try_acquire,
 };
 use async_trait::async_trait;
 use object_store::memory::InMemory;
@@ -162,6 +163,71 @@ async fn a_renewed_lease_is_not_taken() {
     );
     assert!(sleeps.load(Ordering::SeqCst) > 20);
     assert_eq!(b.epoch(), 2);
+}
+
+#[tokio::test]
+async fn a_watch_takes_an_unrenewed_lease_across_attempts() {
+    let (_mem, store) = lease();
+    let (clock_a, clock_b) = (ManualClock::default(), ManualClock::default());
+    let _a = try_acquire(&store, &clock_a, CONFIG, 1, null)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut watch = Watch::default();
+    let held = watch
+        .try_acquire(&store, &clock_b, CONFIG, 2, null)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(!held.renewed);
+    assert_eq!(held.expires_in, CONFIG.stale_after());
+    clock_b.advance(Duration::from_secs(5));
+    let held = watch
+        .try_acquire(&store, &clock_b, CONFIG, 2, null)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        held.expires_in,
+        CONFIG.stale_after() - Duration::from_secs(5)
+    );
+    clock_b.advance(held.expires_in);
+    let b = watch
+        .try_acquire(&store, &clock_b, CONFIG, 2, null)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.epoch(), 2);
+}
+
+#[tokio::test]
+async fn a_watch_sees_its_holder_renew() {
+    let (_mem, store) = lease();
+    let (clock_a, clock_b) = (ManualClock::default(), ManualClock::default());
+    let mut a = try_acquire(&store, &clock_a, CONFIG, 1, null)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut watch = Watch::default();
+    let held = watch
+        .try_acquire(&store, &clock_b, CONFIG, 2, null)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(!held.renewed);
+    clock_b.advance(Duration::from_secs(8));
+    a.renew(&clock_a).await.unwrap();
+    let held = watch
+        .try_acquire(&store, &clock_b, CONFIG, 2, null)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(held.renewed);
+    assert_eq!(
+        held.expires_in,
+        CONFIG.stale_after(),
+        "a renewal restarts the watch"
+    );
 }
 
 /// Applies every write, and reports the next one as failed after it took effect.
